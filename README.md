@@ -1,17 +1,34 @@
 # Research desk with human-confirmed paper trading
 
-LangGraph investment committee that researches **US and Hong Kong** equities, pauses for human approval in a local operator console, and submits approved orders to an IBKR paper account via IB Gateway.
+LangGraph investment committee that researches **US and Hong Kong** equities, pauses for approval in a local operator console, and submits approved orders to an IBKR paper account via IB Gateway.
 
-## Architecture
+Architecture, data sources, agents, and process flows: [docs/architecture.md](docs/architecture.md). Operator steps: [docs/user-guide.md](docs/user-guide.md).
 
-- **Markets**: separate US (`/us`) and Hong Kong (`/hk`) desks — SMART/USD and SEHK/HKD
-- **Research**: yfinance for statements, ratios, news, and daily bars
-- **Universes**: S&P 100 (`config/universe.csv`); HSI + Hang Seng TECH (`config/universe-hk.csv`)
-- **Decision**: four specialist agents → portfolio manager → risk narrative → deterministic policy
-- **HITL**: operator console (approve / edit / reject) with a market switcher
-- **Execution**: IBKR paper Gateway only in phase 1 (`IBKR_LIVE_ORDERS_ENABLED=false`)
-- **Autopilot**: optional paper pass after each venue’s open (`America/New_York` and `Asia/Hong_Kong`)
+## What the desk does
+
+Two desks share one API, one Postgres database, and one IBKR paper account:
+
+| Desk | Console | Venue | Universe | Benchmark |
+|---|---|---|---|---|
+| US | `/us` | SMART / USD | S&P 100 (`config/universe.csv`) | SPX |
+| Hong Kong | `/hk` | SEHK / HKD | HSI + Hang Seng TECH (`config/universe-hk.csv`) | HSI |
+
+A research run fans out to four specialist agents (fundamentals, technicals, sentiment, macro). The portfolio manager writes a thesis, the risk agent writes a narrative, and a code policy engine builds or rejects a limit proposal. The run pauses in the Inbox. After approval, the API re-checks policy and submits to IBKR paper.
+
+Research uses Yahoo Finance for statements, bars, news, earnings dates, and positioning, plus HKEX headlines and Stock Connect turnover on the Hong Kong desk, and a committed FOMC/CPI/payrolls calendar. IBKR supplies live quotes, cash, positions, and fills. Event fetches fail open: missing data is marked unavailable and the run continues.
+
+Mechanical exits watch open longs for max-loss and SMA50 breaks. An elapsed horizon re-runs the committee. Paper autopilot, when armed, runs shortly after each venue open: expire stale Inbox rows, review exits, approve eligible flatten proposals, scan, research a short list, and auto-approve LIMIT proposals at `AUTO_MIN_CONVICTION` or higher.
+
+The Book panel shows cash, positions, fills, and sleeve equity versus SPX or HSI.
+
+## Architecture at a glance
+
+- **Console**: React app behind Caddy on `:8080`, with a US / Hong Kong switcher
+- **API**: FastAPI process that owns the LangGraph, scanner, exit review, autopilot, fill reconcile, and IB session
+- **Store**: Postgres for runs, proposals, fills, position plans, scans, snapshots, event cache, audit, and graph checkpoints
 - **Models**: Nous Portal OpenAI-compatible API
+- **Broker**: IB Gateway paper; live orders stay off (`IBKR_LIVE_ORDERS_ENABLED=false`)
+- **Background loops**: weekday exit review, 30-second fill reconcile, per-market autopilot after the open
 
 ## Quick start
 
@@ -40,8 +57,6 @@ cd web && npm install && npm run dev
 
 Open the console at `http://localhost:5173` (dev) or `http://localhost:8080` (Caddy). `docker compose down` stops Gateway with the rest of the stack.
 
-Operator details: [docs/user-guide.md](docs/user-guide.md).
-
 ## Deploy on a Linux box (internal network)
 
 Use this path for a LAN-only test host that pulls pre-built API/web images from AWS ECR. Keep the box off the public internet — Caddy currently has no auth.
@@ -50,7 +65,7 @@ Use this path for a LAN-only test host that pulls pre-built API/web images from 
 
 - Docker Engine + Compose plugin
 - AWS CLI v2
-- Outbound HTTPS to AWS (ECR), Nous Portal, and IBKR as needed
+- Outbound HTTPS to AWS (ECR), Nous Portal, Yahoo Finance, HKEX, and IBKR as needed
 - Pulumi CLI + Node.js 20+ on the machine that provisions AWS (can be your laptop)
 
 ### 1. Provision ECR (once)
@@ -134,3 +149,4 @@ A future AWS VM can reuse the same ECR images and compose override; VM/host IaC 
 - Research agents never receive order-submit tools.
 - Live trading requires both `IBKR_TRADING_MODE=live` and `IBKR_LIVE_ORDERS_ENABLED=true`.
 - Paper mode refuses any account id that does not start with `DU`.
+- Paper autopilot stays disarmed in live mode.

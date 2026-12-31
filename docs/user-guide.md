@@ -281,5 +281,6 @@ For edits, include `"quantity"` and/or `"limit_price"`.
 ## Related docs
 
 - Project overview: [README.md](../README.md)
+- Architecture and process flows: [architecture.md](architecture.md)
 - Environment template: [.env.example](../.env.example)
 - Model map: [config/models.yaml](../config/models.yaml)
