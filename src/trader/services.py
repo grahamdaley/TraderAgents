@@ -25,6 +25,20 @@ logger = logging.getLogger(__name__)
 AUTOPILOT_OPERATOR = "autopilot"
 
 
+def classify_run_error(exc: BaseException | str) -> str:
+    """Map Nous payment failures to llm_quota; otherwise keep the original text."""
+    text = str(exc)
+    lowered = text.lower()
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if status == 402 or "402" in lowered or "payment required" in lowered:
+        return f"llm_quota: {text}"
+    if "insufficient" in lowered and any(
+        token in lowered for token in ("credit", "quota", "balance", "fund")
+    ):
+        return f"llm_quota: {text}"
+    return text
+
+
 def decision_event_type(operator: str) -> str:
     return "auto_decision" if operator == AUTOPILOT_OPERATOR else "human_decision"
 
@@ -47,6 +61,7 @@ async def start_research_run(
     run_kind: str = "research",
     position_context: dict[str, Any] | None = None,
     exit_reason: str | None = None,
+    override_earnings_blackout: bool = False,
 ) -> dict[str, Any]:
     run_id = str(uuid4())
     thread_id = run_id
@@ -57,6 +72,7 @@ async def start_research_run(
         run_kind=run_kind,
         position_context=position_context,
         exit_reason=exit_reason,
+        override_earnings_blackout=override_earnings_blackout,
     )
     await store.create_run(
         session,
@@ -83,17 +99,18 @@ async def start_research_run(
             logger.info("run interrupted for human approval: %s", run_id)
     except Exception as exc:  # noqa: BLE001
         logger.exception("run failed")
+        error = classify_run_error(exc)
         await store.update_run(
             session,
             run_id,
             status=RunStatus.FAILED.value,
-            error=str(exc),
+            error=error,
         )
         await store.add_audit(
             session,
             event_type="run_failed",
             run_id=run_id,
-            payload={"error": str(exc)},
+            payload={"error": error, "kind": error.split(":", 1)[0]},
         )
         raise
 

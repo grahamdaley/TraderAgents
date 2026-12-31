@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from datetime import timedelta
+from datetime import date, timedelta
 
 from trader.config import Settings, get_settings
 from trader.markets import (
@@ -39,6 +39,53 @@ def _position_qty(
     return 0.0
 
 
+def _open_long_count(book: BookSnapshot) -> int:
+    return sum(1 for pos in book.positions if float(pos.quantity or 0) > 0)
+
+
+def occupied_name_tickers(book: BookSnapshot) -> set[str]:
+    """Filled longs plus names with a working BUY that would open a new slot."""
+    names = {
+        str(pos.ticker).upper()
+        for pos in book.positions
+        if float(pos.quantity or 0) > 0
+    }
+    for order in book.open_orders or []:
+        side = str(order.get("side") or "").upper()
+        if side not in {"BUY", "BOT"}:
+            continue
+        ticker = str(order.get("ticker") or "").upper()
+        if ticker:
+            names.add(ticker)
+    return names
+
+
+def _name_cap_blocks_buy(book: BookSnapshot, ticker: str, settings: Settings) -> tuple[bool, int]:
+    occupied = occupied_name_tickers(book)
+    if ticker.upper() in occupied:
+        return False, len(occupied)
+    return len(occupied) >= settings.max_open_names, len(occupied)
+
+
+def _sessions_until(target: date, today: date) -> int:
+    """Weekday sessions from today until target. 0 means today."""
+    if target <= today:
+        return 0
+    days = 0
+    cursor = today
+    while cursor < target:
+        cursor = cursor + timedelta(days=1)
+        if cursor.weekday() < 5:
+            days += 1
+    return days
+
+
+def proposal_ttl_minutes(run_kind: str | None, settings: Settings) -> int:
+    if str(run_kind or "") in {"exit_rule", "horizon_review"}:
+        return max(1, int(settings.exit_proposal_ttl_minutes))
+    return max(1, int(settings.proposal_ttl_minutes))
+
+
 def build_trade_proposal(
     *,
     run_id: str,
@@ -51,6 +98,9 @@ def build_trade_proposal(
     open_proposal_tickers: set[str] | None = None,
     settings: Settings | None = None,
     market: MarketId | str = "us",
+    run_kind: str | None = None,
+    next_earnings: date | None = None,
+    override_earnings_blackout: bool = False,
 ) -> TradeProposal:
     settings = settings or get_settings()
     mid = parse_market(str(market))
@@ -105,6 +155,65 @@ def build_trade_proposal(
             detail="No open proposal for ticker",
         )
     )
+
+    if thesis.side == Side.BUY:
+        at_cap, open_names = _name_cap_blocks_buy(book, ticker, settings)
+        checks.append(
+            PolicyCheck(
+                name="max_open_names",
+                passed=not at_cap,
+                detail=(
+                    f"{open_names} names already open or working; cap is {settings.max_open_names}"
+                    if at_cap
+                    else f"{open_names} names open or working; cap is {settings.max_open_names}"
+                ),
+            )
+        )
+        if at_cap:
+            raise PolicyRejection(
+                f"Book already has {settings.max_open_names} open names", checks
+            )
+
+    blackout = int(settings.earnings_buy_blackout_sessions or 0)
+    if (
+        thesis.side == Side.BUY
+        and blackout > 0
+        and next_earnings is not None
+        and not override_earnings_blackout
+    ):
+        sessions = _sessions_until(next_earnings, utcnow().date())
+        inside = sessions <= blackout
+        checks.append(
+            PolicyCheck(
+                name="earnings_blackout",
+                passed=not inside,
+                detail=(
+                    f"Next earnings {next_earnings.isoformat()} is within "
+                    f"{blackout} session(s)"
+                    if inside
+                    else f"Next earnings {next_earnings.isoformat()} is outside the "
+                    f"{blackout}-session blackout"
+                ),
+            )
+        )
+        if inside:
+            raise PolicyRejection(
+                "New BUY blocked inside the earnings blackout", checks
+            )
+    elif thesis.side == Side.BUY:
+        checks.append(
+            PolicyCheck(
+                name="earnings_blackout",
+                passed=True,
+                detail=(
+                    "Operator override"
+                    if override_earnings_blackout
+                    else "No earnings date available"
+                    if next_earnings is None
+                    else "Earnings blackout disabled"
+                ),
+            )
+        )
 
     size_pct = min(max(thesis.size_pct_nav, 0.0), settings.max_position_pct)
     clipped = size_pct < thesis.size_pct_nav
@@ -235,7 +344,9 @@ def build_trade_proposal(
         reference_price * (1.001 if thesis.side == Side.BUY else 0.999),
         mid,
     )
-    expires_at = utcnow() + timedelta(minutes=settings.proposal_ttl_minutes)
+    expires_at = utcnow() + timedelta(
+        minutes=proposal_ttl_minutes(run_kind, settings)
+    )
     proposal = TradeProposal(
         run_id=run_id,
         ticker=ticker,
@@ -335,6 +446,28 @@ def revalidate_for_execution(
         )
 
     if proposal.side == Side.BUY:
+        at_cap, open_names = _name_cap_blocks_buy(book, proposal.ticker, settings)
+        if at_cap:
+            raise PolicyRejection(
+                f"Book already has {settings.max_open_names} open names",
+                [
+                    PolicyCheck(
+                        name="max_open_names",
+                        passed=False,
+                        detail=(
+                            f"{open_names} names already open or working; "
+                            f"cap is {settings.max_open_names}"
+                        ),
+                    )
+                ],
+            )
+        checks.append(
+            PolicyCheck(
+                name="max_open_names",
+                passed=True,
+                detail=f"{open_names} names open or working; cap is {settings.max_open_names}",
+            )
+        )
         notional = proposal.quantity * live_price
         if notional > book.cash:
             raise PolicyRejection(

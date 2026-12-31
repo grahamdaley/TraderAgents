@@ -1070,6 +1070,19 @@ _adapter: IBKRAdapter | None = None
 _adapter_lock = threading.Lock()
 
 
+def peek_broker() -> IBKRAdapter | None:
+    return _adapter
+
+
+def broker_connected() -> bool:
+    adapter = peek_broker()
+    if adapter is None:
+        return False
+    if adapter.using_mock:
+        return True
+    return adapter._is_connected()
+
+
 def get_broker() -> IBKRAdapter:
     global _adapter
     with _adapter_lock:

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from trader import store
-from trader.broker import get_broker
+from trader.broker import broker_connected, get_broker, peek_broker
 from trader.config import get_settings
 from trader.db import get_session_factory, init_db
 from trader.autopilot import autopilot_armed, autopilot_loop
@@ -46,21 +46,49 @@ async def lifespan(app: FastAPI):
         else:
             logger.error("Nous catalog check failed: %s", exc)
             raise
-    try:
-        # Connect off the uvicorn loop — IB client owns its own thread/loop.
-        await asyncio.to_thread(get_broker)
-    except Exception as exc:  # noqa: BLE001
-        if settings.allow_mock_broker:
-            logger.warning("Broker init warning: %s", exc)
-        else:
-            logger.error("Broker init failed (ALLOW_MOCK_BROKER=false): %s", exc)
-            raise
+    retry_for = max(30, int(settings.broker_connect_retry_seconds))
+    deadline = asyncio.get_running_loop().time() + retry_for
+    last_broker_error: Exception | None = None
+    while True:
+        try:
+            # Connect off the uvicorn loop — IB client owns its own thread/loop.
+            await asyncio.to_thread(get_broker)
+            last_broker_error = None
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_broker_error = exc
+            if settings.allow_mock_broker:
+                logger.warning("Broker init warning: %s", exc)
+                break
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                logger.error("Broker init failed (ALLOW_MOCK_BROKER=false): %s", exc)
+                raise
+            logger.warning(
+                "Broker init failed; retrying for %.0fs: %s", remaining, exc
+            )
+            await asyncio.sleep(min(10.0, max(2.0, remaining)))
+    if last_broker_error and not settings.allow_mock_broker:
+        raise last_broker_error
     try:
         from trader.graph import get_compiled_graph
 
         await asyncio.to_thread(get_compiled_graph)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Graph init warning: %s", exc)
+    try:
+        factory = get_session_factory()
+        async with factory() as session:
+            await store.expire_stale_proposals(session)
+            from trader.markets import MARKETS
+
+            for mid in MARKETS:
+                try:
+                    await review_exits(session, scheduled=False, market=mid)
+                except Exception:
+                    logger.exception("boot exit review failed for %s", mid)
+    except Exception:
+        logger.exception("boot expiry/exit sweep failed")
     review_task = asyncio.create_task(exit_review_loop(), name="exit-review-loop")
     fill_task = asyncio.create_task(fill_reconcile_loop(), name="fill-reconcile-loop")
     autopilot_task = asyncio.create_task(autopilot_loop(), name="autopilot-loop")
@@ -86,6 +114,7 @@ app.add_middleware(
 class StartRunRequest(BaseModel):
     ticker: str = Field(min_length=1, max_length=16)
     market: str = Field(default="us")
+    override_earnings_blackout: bool = False
 
 
 class ScanRequest(BaseModel):
@@ -93,16 +122,32 @@ class ScanRequest(BaseModel):
 
 
 @app.get("/api/health")
-async def health() -> dict[str, Any]:
+async def health(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     settings = get_settings()
+    adapter = peek_broker()
+    mock_broker = bool(adapter.using_mock) if adapter is not None else False
+    connected = broker_connected()
+    llm_quota = False
+    try:
+        runs = await store.list_runs(session, limit=40)
+        llm_quota = any(
+            str(getattr(row, "error", "") or "").startswith("llm_quota")
+            and str(getattr(row, "status", "") or "") == "failed"
+            for row in runs[:12]
+        )
+    except Exception:  # noqa: BLE001
+        llm_quota = False
+    ok = connected
     return {
-        "ok": True,
+        "ok": ok,
+        "broker_connected": connected,
         "trading_mode": settings.ibkr_trading_mode,
         "live_orders_enabled": settings.ibkr_live_orders_enabled,
         "mock_llm": settings.allow_mock_llm or not bool(settings.nous_api_key),
-        "mock_broker": get_broker().using_mock,
+        "mock_broker": mock_broker,
         "autopilot_enabled": settings.auto_trade_enabled,
         "autopilot_armed": autopilot_armed(settings),
+        "llm_quota": llm_quota,
     }
 
 
@@ -121,7 +166,12 @@ async def create_run(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     try:
-        return await start_research_run(session, ticker, market=market)
+        return await start_research_run(
+            session,
+            ticker,
+            market=market,
+            override_earnings_blackout=body.override_earnings_blackout,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.exception("create_run failed")
         raise HTTPException(500, str(exc)) from exc
@@ -197,21 +247,40 @@ async def proposals(
     session: AsyncSession = Depends(get_session),
 ) -> list[dict[str, Any]]:
     mid = _parse_market_param(market)
+    await store.expire_stale_proposals(session, market=mid)
     rows = await store.list_open_proposals(session, market=mid)
-    return [
-        {
-            "id": r.id,
-            "run_id": r.run_id,
-            "ticker": r.ticker,
-            "market": getattr(r, "market", None) or mid,
-            "status": r.status,
-            "content_hash": r.content_hash,
-            "expires_at": r.expires_at,
-            "payload": r.payload,
-            "created_at": r.created_at,
-        }
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        run = await store.get_run(session, r.run_id)
+        state = (run.state_snapshot if run else None) or {}
+        thesis = state.get("pm_thesis") or {}
+        next_earnings = None
+        try:
+            from trader.events import cached_next_earnings_date
+
+            found = await asyncio.to_thread(
+                cached_next_earnings_date, r.ticker, market=mid
+            )
+            next_earnings = found.isoformat() if found else None
+        except Exception:  # noqa: BLE001
+            next_earnings = None
+        out.append(
+            {
+                "id": r.id,
+                "run_id": r.run_id,
+                "ticker": r.ticker,
+                "market": getattr(r, "market", None) or mid,
+                "status": r.status,
+                "content_hash": r.content_hash,
+                "expires_at": r.expires_at,
+                "payload": r.payload,
+                "created_at": r.created_at,
+                "conviction": thesis.get("conviction"),
+                "next_earnings": next_earnings,
+                "run_kind": state.get("run_kind"),
+            }
+        )
+    return out
 
 
 @app.get("/api/proposals/{proposal_id}")
@@ -313,7 +382,10 @@ def _candidate_out(row: Any) -> dict[str, Any]:
             "reason": row.get("reason") or "",
             "signals": list(row.get("signals") or []),
             "headlines": list(row.get("headlines") or []),
+            "next_earnings_date": row.get("next_earnings_date")
+            or _earnings_from_signals(row.get("signals") or []),
         }
+    signals = list(row.signals or [])
     return {
         "ticker": row.ticker,
         "rank": row.rank,
@@ -321,9 +393,18 @@ def _candidate_out(row: Any) -> dict[str, Any]:
         "sector": row.sector,
         "name": row.name,
         "reason": row.reason,
-        "signals": list(row.signals or []),
+        "signals": signals,
         "headlines": list(row.headlines or []),
+        "next_earnings_date": _earnings_from_signals(signals),
     }
+
+
+def _earnings_from_signals(signals: list[Any]) -> str | None:
+    for signal in signals:
+        text = str(signal)
+        if text.startswith("earnings "):
+            return text.split(" ", 1)[-1]
+    return None
 
 
 async def _hold_tickers(session: AsyncSession, market: str = "us") -> set[str]:
@@ -454,6 +535,40 @@ async def exits_review(
     except Exception as exc:  # noqa: BLE001
         logger.exception("exit review failed")
         raise HTTPException(500, str(exc)) from exc
+
+
+@app.get("/api/performance")
+async def performance(
+    market: str = "us",
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from trader.performance import list_snapshots, record_desk_snapshot, snapshot_to_dict
+
+    mid = _parse_market_param(market)
+    rows = await list_snapshots(session, market=mid)
+    latest = snapshot_to_dict(rows[-1]) if rows else None
+    if latest is None:
+        try:
+            latest = await record_desk_snapshot(session, market=mid)
+            rows = await list_snapshots(session, market=mid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("performance snapshot skipped: %s", exc)
+    return {
+        "market": mid,
+        "latest": latest,
+        "snapshots": [snapshot_to_dict(row) for row in rows],
+    }
+
+
+@app.post("/api/performance/snapshot")
+async def performance_snapshot(
+    market: str = "us",
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    from trader.performance import record_desk_snapshot
+
+    mid = _parse_market_param(market)
+    return await record_desk_snapshot(session, market=mid)
 
 
 @app.get("/api/audit")

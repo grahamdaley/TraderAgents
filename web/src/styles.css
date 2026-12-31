@@ -106,6 +106,41 @@ header p {
   margin-bottom: 16px;
 }
 
+.book-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px 16px;
+  margin: 14px 0 0;
+  padding: 0;
+}
+
+.book-summary > div {
+  min-width: 0;
+}
+
+.book-summary dt {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.book-summary dd {
+  margin: 4px 0 0;
+  font-size: 1.05rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.pnl.good {
+  color: #86efac;
+}
+
+.pnl.bad {
+  color: #fca5a5;
+}
+
 .row {
   display: flex;
   gap: 12px;

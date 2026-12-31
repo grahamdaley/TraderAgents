@@ -57,8 +57,17 @@ class Settings(BaseSettings):
     tws_password: str = Field(default="", alias="TWS_PASSWORD")
 
     max_position_pct: float = Field(default=0.10, alias="MAX_POSITION_PCT")
+    max_open_names: int = Field(default=12, alias="MAX_OPEN_NAMES")
     price_band_pct: float = Field(default=0.02, alias="PRICE_BAND_PCT")
     proposal_ttl_minutes: int = Field(default=30, alias="PROPOSAL_TTL_MINUTES")
+    # Long enough for an after-close exit proposal to survive until the next cash open.
+    exit_proposal_ttl_minutes: int = Field(default=1080, alias="EXIT_PROPOSAL_TTL_MINUTES")
+    earnings_buy_blackout_sessions: int = Field(
+        default=2, alias="EARNINGS_BUY_BLACKOUT_SESSIONS"
+    )
+    broker_connect_retry_seconds: int = Field(
+        default=240, alias="BROKER_CONNECT_RETRY_SECONDS"
+    )
     exit_max_loss_pct: float = Field(default=0.08, alias="EXIT_MAX_LOSS_PCT")
     exit_review_hour_utc: int = Field(default=21, alias="EXIT_REVIEW_HOUR_UTC")
     horizon_review_cap: int = Field(default=3, alias="HORIZON_REVIEW_CAP")

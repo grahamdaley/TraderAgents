@@ -33,6 +33,106 @@ function Badge({ status }) {
   return <span className={`badge ${status || ""}`}>{status || "—"}</span>;
 }
 
+function formatMoney(value, currency, { signed = false } = {}) {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  const n = Number(value);
+  const abs = Math.abs(n).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const prefix = signed ? (n > 0 ? "+" : n < 0 ? "−" : "") : n < 0 ? "−" : "";
+  return `${prefix}${abs} ${currency}`;
+}
+
+function pnlClass(value) {
+  if (value == null || Number.isNaN(Number(value)) || Number(value) === 0) return "muted";
+  return Number(value) > 0 ? "pnl good" : "pnl bad";
+}
+
+/** Desk-level book summary from cash, open plans, and fill history. */
+function summarizeDesk(book, plansPayload, fills) {
+  const currency = book?.currency || "USD";
+  const cash = book?.cash != null ? Number(book.cash) : null;
+  const plans = plansPayload?.plans || [];
+  const unplanned = plansPayload?.unplanned || [];
+
+  let costBasis = 0;
+  let marketValue = 0;
+  let marked = 0;
+  for (const plan of plans) {
+    const qty = Number(plan.quantity) || 0;
+    const avg = Number(plan.avg_price);
+    if (!(qty > 0) || Number.isNaN(avg)) continue;
+    costBasis += qty * avg;
+    const close =
+      plan.last_close != null && !Number.isNaN(Number(plan.last_close))
+        ? Number(plan.last_close)
+        : avg;
+    marketValue += qty * close;
+    if (plan.last_close != null) marked += 1;
+  }
+  for (const pos of unplanned) {
+    const qty = Number(pos.quantity) || 0;
+    const avg = Number(pos.avg_cost);
+    if (!(qty > 0) || Number.isNaN(avg)) continue;
+    costBasis += qty * avg;
+    marketValue += qty * avg;
+  }
+
+  const byTicker = {};
+  for (const fill of fills || []) {
+    const ticker = String(fill.ticker || "").toUpperCase();
+    if (!ticker) continue;
+    const row = byTicker[ticker] || {
+      buyQty: 0,
+      buyCost: 0,
+      sellQty: 0,
+      sellProceeds: 0,
+    };
+    const qty = Number(fill.quantity) || 0;
+    const px = Number(fill.fill_price) || 0;
+    const side = String(fill.side || "").toUpperCase();
+    if (side === "BUY") {
+      row.buyQty += qty;
+      row.buyCost += qty * px;
+    } else if (side === "SELL") {
+      row.sellQty += qty;
+      row.sellProceeds += qty * px;
+    }
+    byTicker[ticker] = row;
+  }
+  let realized = 0;
+  let closedNames = 0;
+  for (const row of Object.values(byTicker)) {
+    if (!(row.sellQty > 0) || !(row.buyQty > 0)) continue;
+    const sold = Math.min(row.sellQty, row.buyQty);
+    const avgBuy = row.buyCost / row.buyQty;
+    const proceeds = row.sellProceeds * (sold / row.sellQty);
+    realized += proceeds - avgBuy * sold;
+    closedNames += 1;
+  }
+
+  const unrealized = marketValue - costBasis;
+  const equity = cash != null ? cash + marketValue : null;
+  const openCount = plans.length + unplanned.length;
+  const openOrders = (book?.open_orders || []).length;
+
+  return {
+    currency,
+    cash,
+    equity,
+    openCount,
+    openOrders,
+    costBasis,
+    marketValue,
+    unrealized,
+    unrealizedPct: costBasis > 0 ? (unrealized / costBasis) * 100 : null,
+    marked,
+    realized,
+    closedNames,
+  };
+}
+
 function Hint({ hint, children, className = "" }) {
   const [pos, setPos] = useState(null);
 
@@ -103,6 +203,7 @@ function RunsPanel({ onSelectRun }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState(null);
+  const [overrideEarnings, setOverrideEarnings] = useState(false);
 
   useEffect(() => {
     setTicker(market.defaultTicker);
@@ -129,7 +230,11 @@ function RunsPanel({ onSelectRun }) {
     try {
       const result = await api("/api/runs", {
         method: "POST",
-        body: JSON.stringify({ ticker, market: market.id }),
+        body: JSON.stringify({
+          ticker,
+          market: market.id,
+          override_earnings_blackout: overrideEarnings,
+        }),
       });
       await refresh();
       const detail = await api(`/api/runs/${result.run_id}`);
@@ -173,6 +278,14 @@ function RunsPanel({ onSelectRun }) {
               Refresh
             </button>
           </div>
+          <label className="muted" style={{ display: "block", marginTop: 8 }}>
+            <input
+              type="checkbox"
+              checked={overrideEarnings}
+              onChange={(e) => setOverrideEarnings(e.target.checked)}
+            />{" "}
+            Override earnings blackout for this research run
+          </label>
           {error ? <div className="error">{error}</div> : null}
         </div>
 
@@ -252,6 +365,7 @@ function ScanPanel({ onStarted }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [starting, setStarting] = useState("");
+  const [overrideEarnings, setOverrideEarnings] = useState(false);
 
   const refresh = useCallback(async () => {
     setScan(await api(withMarketQuery("/api/scans/latest", market.id)));
@@ -284,7 +398,11 @@ function ScanPanel({ onStarted }) {
     try {
       await api("/api/runs", {
         method: "POST",
-        body: JSON.stringify({ ticker, market: market.id }),
+        body: JSON.stringify({
+          ticker,
+          market: market.id,
+          override_earnings_blackout: overrideEarnings,
+        }),
       });
       onStarted?.();
     } catch (e) {
@@ -314,6 +432,14 @@ function ScanPanel({ onStarted }) {
           {busy ? "Scanning…" : "Run scan"}
         </button>
       </div>
+      <label className="muted" style={{ display: "block", marginBottom: 8 }}>
+        <input
+          type="checkbox"
+          checked={overrideEarnings}
+          onChange={(e) => setOverrideEarnings(e.target.checked)}
+        />{" "}
+        Override earnings blackout when researching a scan name
+      </label>
       {error ? <div className="error">{error}</div> : null}
       <table className="table">
         <thead>
@@ -323,6 +449,7 @@ function ScanPanel({ onStarted }) {
             <th>Sector</th>
             <th>Score</th>
             <th>Signals</th>
+            <th>Earnings</th>
             <th>Why</th>
             <th></th>
           </tr>
@@ -341,6 +468,7 @@ function ScanPanel({ onStarted }) {
               </td>
               <td>{row.score}</td>
               <td className="muted">{(row.signals || []).join(", ")}</td>
+              <td className="muted">{row.next_earnings_date || "—"}</td>
               <td>{row.reason}</td>
               <td>
                 <button
@@ -355,7 +483,7 @@ function ScanPanel({ onStarted }) {
           ))}
           {!candidates.length ? (
             <tr>
-              <td colSpan={7} className="muted">
+                <td colSpan={8} className="muted">
                 Run a scan to rank the universe. Research sends one name to the committee.
               </td>
             </tr>
@@ -454,7 +582,9 @@ function InboxPanel({ onCountChange }) {
             <tr>
               <th>Ticker</th>
               <th>Side</th>
+              <th>Conviction</th>
               <th>Qty</th>
+              <th>Earnings</th>
               <th>Expires</th>
               <th></th>
             </tr>
@@ -464,7 +594,11 @@ function InboxPanel({ onCountChange }) {
               <tr key={item.id}>
                 <td>{item.ticker}</td>
                 <td>{item.payload?.side}</td>
+                <td>
+                  <strong>{item.conviction || "—"}</strong>
+                </td>
                 <td>{item.payload?.quantity}</td>
+                <td className="muted">{item.next_earnings || "—"}</td>
                 <td className="muted">
                   {item.expires_at ? new Date(item.expires_at).toLocaleString() : "—"}
                 </td>
@@ -477,7 +611,7 @@ function InboxPanel({ onCountChange }) {
             ))}
             {!items.length ? (
               <tr>
-                <td colSpan={5} className="muted">
+                <td colSpan={7} className="muted">
                   No proposals awaiting approval.
                 </td>
               </tr>
@@ -494,6 +628,8 @@ function InboxPanel({ onCountChange }) {
           <>
             <p>
               <strong>{p?.ticker}</strong> {p?.side} {p?.quantity} @ limit {p?.limit_price}
+              {selected.conviction ? ` · conviction ${selected.conviction}` : ""}
+              {selected.next_earnings ? ` · earnings ${selected.next_earnings}` : ""}
             </p>
             <p className="muted">Ref price {p?.reference_price} · hash {selected.content_hash?.slice(0, 12)}…</p>
             <p>{p?.thesis_summary}</p>
@@ -548,6 +684,7 @@ function BookPanel() {
   const [book, setBook] = useState(null);
   const [fills, setFills] = useState([]);
   const [plans, setPlans] = useState({ plans: [], unplanned: [] });
+  const [performance, setPerformance] = useState(null);
   const [error, setError] = useState("");
   const [reviewNote, setReviewNote] = useState("");
   const [reviewing, setReviewing] = useState(false);
@@ -555,14 +692,16 @@ function BookPanel() {
   const [reconcileNote, setReconcileNote] = useState("");
 
   const refresh = useCallback(async () => {
-    const [b, f, p] = await Promise.all([
+    const [b, f, p, perf] = await Promise.all([
       api(withMarketQuery("/api/book", market.id)),
       api(withMarketQuery("/api/fills", market.id)),
       api(withMarketQuery("/api/position-plans", market.id)),
+      api(withMarketQuery("/api/performance", market.id)).catch(() => null),
     ]);
     setBook(b);
     setFills(f);
     setPlans(p);
+    setPerformance(perf);
   }, [market.id]);
 
   useEffect(() => {
@@ -617,8 +756,117 @@ function BookPanel() {
     }
   }
 
+  const summary = summarizeDesk(book, plans, fills);
+
   return (
     <div>
+      <div className="panel">
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <div>
+            <h3 style={{ margin: 0 }}>{market.label} position</h3>
+            <p className="muted" style={{ margin: "4px 0 0" }}>
+              Desk cash, open marks from plan last closes, and fill-matched realized P&L since the
+              first fill.
+            </p>
+          </div>
+          <button className="btn secondary" onClick={() => refresh()}>
+            Refresh
+          </button>
+        </div>
+        <dl className="book-summary">
+          <div>
+            <dt>Cash</dt>
+            <dd>{formatMoney(summary.cash, summary.currency)}</dd>
+          </div>
+          <div>
+            <dt>Est. equity</dt>
+            <dd>{formatMoney(summary.equity, summary.currency)}</dd>
+          </div>
+          <div>
+            <dt>Open positions</dt>
+            <dd>
+              {summary.openCount}
+              {summary.openOrders ? (
+                <span className="muted"> · {summary.openOrders} open order{summary.openOrders === 1 ? "" : "s"}</span>
+              ) : null}
+            </dd>
+          </div>
+          <div>
+            <dt>Cost basis</dt>
+            <dd>{formatMoney(summary.costBasis, summary.currency)}</dd>
+          </div>
+          <div>
+            <dt>Est. market value</dt>
+            <dd>
+              {formatMoney(summary.marketValue, summary.currency)}
+              {summary.openCount && summary.marked < summary.openCount ? (
+                <span className="muted"> · {summary.marked}/{summary.openCount} marked</span>
+              ) : null}
+            </dd>
+          </div>
+          <div>
+            <dt>Unrealized</dt>
+            <dd className={pnlClass(summary.unrealized)}>
+              {formatMoney(summary.unrealized, summary.currency, { signed: true })}
+              {summary.unrealizedPct != null ? (
+                <span className="muted">
+                  {" "}
+                  ({summary.unrealizedPct > 0 ? "+" : ""}
+                  {summary.unrealizedPct.toFixed(2)}%)
+                </span>
+              ) : null}
+            </dd>
+          </div>
+          <div>
+            <dt>Realized (fills)</dt>
+            <dd className={pnlClass(summary.realized)}>
+              {formatMoney(summary.realized, summary.currency, { signed: true })}
+              {summary.closedNames ? (
+                <span className="muted">
+                  {" "}
+                  · {summary.closedNames} closed name{summary.closedNames === 1 ? "" : "s"}
+                </span>
+              ) : null}
+            </dd>
+          </div>
+        </dl>
+        {performance?.latest ? (
+          <dl className="book-summary" style={{ marginTop: 16 }}>
+            <div>
+              <dt>Sleeve vs {performance.latest.benchmark_symbol || "index"}</dt>
+              <dd>
+                {performance.latest.sleeve_return != null
+                  ? `${(performance.latest.sleeve_return * 100).toFixed(2)}%`
+                  : "—"}
+                <span className="muted">
+                  {" "}
+                  vs{" "}
+                  {performance.latest.benchmark_return != null
+                    ? `${(performance.latest.benchmark_return * 100).toFixed(2)}%`
+                    : "—"}
+                </span>
+              </dd>
+            </div>
+            <div>
+              <dt>Alpha</dt>
+              <dd className={pnlClass(performance.latest.alpha)}>
+                {performance.latest.alpha != null
+                  ? `${(performance.latest.alpha * 100).toFixed(2)}%`
+                  : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>Snapshot equity</dt>
+              <dd>{formatMoney(performance.latest.equity, summary.currency)}</dd>
+            </div>
+          </dl>
+        ) : (
+          <p className="muted" style={{ marginTop: 12 }}>
+            Daily sleeve vs index appears after the first snapshot.
+          </p>
+        )}
+      </div>
+
       <div className="panel">
         <div className="row" style={{ justifyContent: "space-between" }}>
           <div>
@@ -914,9 +1162,21 @@ function DeskApp({ marketId }) {
   }, [refreshInboxCount]);
 
   useEffect(() => {
-    api("/api/health")
-      .then(setHealth)
-      .catch(() => setHealth({ ok: false }));
+    let cancelled = false;
+    const load = () =>
+      api("/api/health")
+        .then((data) => {
+          if (!cancelled) setHealth(data);
+        })
+        .catch(() => {
+          if (!cancelled) setHealth({ ok: false, broker_connected: false });
+        });
+    load();
+    const id = setInterval(load, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
   }, []);
 
   return (
@@ -932,8 +1192,13 @@ function DeskApp({ marketId }) {
           {health?.trading_mode ? (
             <>
               mode <strong>{health.trading_mode}</strong>
-              {health.mock_broker ? " · mock broker" : " · IBKR connected"}
+              {health.mock_broker
+                ? " · mock broker"
+                : health.broker_connected
+                  ? " · IBKR connected"
+                  : " · IBKR disconnected"}
               {health.mock_llm ? " · mock LLM" : " · Nous"}
+              {health.llm_quota ? " · LLM quota" : ""}
               {health.autopilot_armed ? " · Autopilot armed" : " · Autopilot off"}
             </>
           ) : (

@@ -316,6 +316,8 @@ def build_reason(row: dict[str, Any]) -> str:
     headlines = row.get("headlines") or []
     if headlines:
         bits.append(f"headline: {headlines[0]}")
+    if row.get("next_earnings_date"):
+        bits.append(f"next earnings {row['next_earnings_date']}")
     return "; ".join(bits)[:500]
 
 
@@ -455,6 +457,19 @@ def _enrich_shortlist(rows: list[dict[str, Any]], tools: MarketDataTools) -> Non
             headlines = [a["title"] for a in news.get("articles") or [] if a.get("title")][:3]
         except Exception as exc:  # noqa: BLE001
             logger.warning("news unavailable for %s: %s", ticker, exc)
+        try:
+            from trader.events import earnings_snapshot
+
+            earnings = earnings_snapshot(ticker)
+            row["next_earnings_date"] = earnings.get("next_earnings")
+            if row["next_earnings_date"]:
+                row["signals"] = list(
+                    dict.fromkeys(
+                        [*row["signals"], f"earnings {row['next_earnings_date']}"]
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("earnings date unavailable for %s: %s", ticker, exc)
         delta, extra = pass2_adjustment(
             trend_ok=bool(row.get("trend_ok")),
             gap_and_volume=bool(row.get("gap_and_volume")),
@@ -523,6 +538,8 @@ def run_scan(
     bars = download_bars(symbols + extra)
     macro = macro if macro is not None else tools.get_macro_snapshot(market=mid)
     regime = classify_regime(macro.get("vix"), macro.get("spx_1m_return"))
+    if macro.get("event_within_1_session") and regime == "risk_on":
+        regime = "neutral"
 
     market_bars = bars.get(index_symbol)
     index_features = bar_features(market_bars) if market_bars is not None else {}

@@ -68,6 +68,7 @@ class ICState(TypedDict, total=False):
     run_kind: str
     position_context: dict[str, Any] | None
     exit_reason: str | None
+    override_earnings_blackout: bool
 
 
 def _node_update(
@@ -322,6 +323,16 @@ def fundamental_node(state: ICState) -> dict[str, Any]:
     citation_ids = []
     if data.get("citation"):
         citation_ids.append(data["citation"]["source_id"])
+    try:
+        from trader.events import positioning_packet
+
+        extra = positioning_packet(
+            state["ticker"], market=str(state.get("market") or "us")
+        )
+        data = {**data, "events": extra}
+        citation_ids.extend(extra.get("citation_ids") or [])
+    except Exception:  # noqa: BLE001
+        logger.warning("positioning packet failed for %s", state.get("ticker"))
     report, model_id = _invoke_structured(
         "fundamental",
         (
@@ -383,6 +394,19 @@ def sentiment_node(state: ICState) -> dict[str, Any]:
     citation_ids = []
     if data.get("citation"):
         citation_ids.append(data["citation"]["source_id"])
+    try:
+        from trader.events import china_policy_headlines, hkex_headlines
+
+        if str(state.get("market") or "us") == "hk":
+            hkex = hkex_headlines(state["ticker"])
+            policy = china_policy_headlines()
+            data = {**data, "hkex": hkex, "china_policy": policy}
+            for item in (hkex, policy):
+                citation = (item or {}).get("citation") or {}
+                if citation.get("source_id"):
+                    citation_ids.append(citation["source_id"])
+    except Exception:  # noqa: BLE001
+        logger.warning("HK headline packet failed for %s", state.get("ticker"))
     report, model_id = _invoke_structured(
         "sentiment",
         (
@@ -412,6 +436,20 @@ def macro_node(state: ICState) -> dict[str, Any]:
     citation_ids = []
     if data.get("citation"):
         citation_ids.append(data["citation"]["source_id"])
+    try:
+        from trader.events import macro_event_packet
+
+        events = macro_event_packet(str(state.get("market") or "us"))
+        data = {**data, "events": events}
+        citation = (events or {}).get("citation") or {}
+        if citation.get("source_id"):
+            citation_ids.append(citation["source_id"])
+        for key in ("southbound", "china_policy"):
+            extra = ((events or {}).get(key) or {}).get("citation") or {}
+            if extra.get("source_id"):
+                citation_ids.append(extra["source_id"])
+    except Exception:  # noqa: BLE001
+        logger.warning("macro event packet failed")
     report, model_id = _invoke_structured(
         "macro",
         (
@@ -520,6 +558,14 @@ def policy_node(state: ICState) -> dict[str, Any]:
         )
 
     try:
+        next_earnings = None
+        if thesis.side.value == "BUY":
+            try:
+                from trader.events import next_earnings_date
+
+                next_earnings = next_earnings_date(state["ticker"], market=market)
+            except Exception:  # noqa: BLE001
+                logger.warning("earnings lookup failed for %s", state.get("ticker"))
         proposal = build_trade_proposal(
             run_id=state["run_id"],
             thesis=thesis,
@@ -530,6 +576,9 @@ def policy_node(state: ICState) -> dict[str, Any]:
             citation_ids=list(dict.fromkeys(state.get("citation_ids") or [])),
             open_proposal_tickers=list_open_proposal_tickers_sync(market),
             market=market,
+            run_kind=str(state.get("run_kind") or "research"),
+            next_earnings=next_earnings,
+            override_earnings_blackout=bool(state.get("override_earnings_blackout")),
         )
         nodes = _mark(nodes, "policy", NodeStatus.DONE)
         return {
@@ -823,6 +872,7 @@ def initial_state(
     run_kind: str = "research",
     position_context: dict[str, Any] | None = None,
     exit_reason: str | None = None,
+    override_earnings_blackout: bool = False,
 ) -> ICState:
     node_names = [
         "fundamental",
@@ -860,4 +910,5 @@ def initial_state(
         "run_kind": run_kind,
         "position_context": position_context,
         "exit_reason": exit_reason,
+        "override_earnings_blackout": override_earnings_blackout,
     }

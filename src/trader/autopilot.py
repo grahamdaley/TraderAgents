@@ -36,8 +36,13 @@ _autopilot_lock = asyncio.Lock()
 
 
 def pass_already_finished(payload: dict[str, Any] | None) -> bool:
-    """Only a finished audit closes the New York day."""
-    return (payload or {}).get("phase") == "finished"
+    """A finished audit closes the day unless every research name failed on quota."""
+    data = payload or {}
+    if data.get("phase") != "finished":
+        return False
+    if data.get("outcome") == "quota_failed":
+        return False
+    return True
 
 
 def autopilot_armed(settings: Settings | None = None) -> bool:
@@ -375,6 +380,15 @@ async def _run_locked_pass(
     buys_used = await _buys_already_used(session, day, market=market)
     error: str | None = None
     try:
+        expired = await store.expire_stale_proposals(session, market=market)
+        if expired:
+            actions.append(
+                {
+                    "action": "expire_stale",
+                    "market": market,
+                    "count": len(expired),
+                }
+            )
         await review_exits(
             session,
             now=moment,
@@ -383,6 +397,27 @@ async def _run_locked_pass(
             market=market,
         )
         waiting = await store.list_runs(session, limit=200, market=market)
+        stale_exits = False
+        for run in waiting:
+            if getattr(run, "status", None) != "awaiting_human":
+                continue
+            state = getattr(run, "state_snapshot", None) or {}
+            if not is_exit_rule_state(state):
+                continue
+            proposal = state.get("trade_proposal") or {}
+            if proposal_expired(proposal, moment):
+                stale_exits = True
+                break
+        if stale_exits:
+            await store.expire_stale_proposals(session, market=market)
+            await review_exits(
+                session,
+                now=moment,
+                scheduled=False,
+                include_horizon=False,
+                market=market,
+            )
+            waiting = await store.list_runs(session, limit=200, market=market)
         for run in waiting:
             if getattr(run, "status", None) != "awaiting_human":
                 continue
@@ -422,6 +457,7 @@ async def _run_locked_pass(
             )
 
         held: set[str] = set()
+        occupied: set[str] = set()
         try:
             book = await asyncio.to_thread(get_book_snapshot, market)
             held = {
@@ -429,6 +465,9 @@ async def _run_locked_pass(
                 for p in book.positions
                 if getattr(p, "quantity", 0) > 0
             }
+            from trader.policy import occupied_name_tickers
+
+            occupied = occupied_name_tickers(book)
         except Exception as exc:  # noqa: BLE001
             logger.warning("autopilot scan continuing without book: %s", exc)
             actions.append({"action": "book_unavailable", "error": str(exc)})
@@ -462,9 +501,21 @@ async def _run_locked_pass(
         open_rows = await store.list_open_proposals(session, market=market)
         blocked = {row.ticker.upper() for row in open_rows}
         blocked |= _ran_today(recent, day, market=market)
+        research_limit = settings.auto_research_top_n
+        occupied_count = len(occupied or held)
+        if occupied_count >= settings.max_open_names:
+            research_limit = 0
+            actions.append(
+                {
+                    "action": "book_cap",
+                    "market": market,
+                    "open_names": occupied_count,
+                    "cap": settings.max_open_names,
+                }
+            )
         chosen = select_research_names(
             result["candidates"],
-            limit=settings.auto_research_top_n,
+            limit=research_limit,
             held=held,
             blocked=blocked,
             restricted=settings.restricted_set,
@@ -475,12 +526,15 @@ async def _run_locked_pass(
                 started = await start_research_run(session, ticker, market=market)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("autopilot research failed for %s", ticker)
+                from trader.services import classify_run_error
+
+                classified = classify_run_error(exc)
                 actions.append(
                     {
                         "ticker": ticker,
                         "market": market,
                         "action": "research_error",
-                        "error": str(exc),
+                        "error": classified,
                     }
                 )
                 continue
@@ -515,6 +569,21 @@ async def _run_locked_pass(
         logger.exception("autopilot pass failed")
         error = str(exc)
 
+    research_rows = [
+        row
+        for row in actions
+        if row.get("action") in {"research", "research_error"}
+    ]
+    quota_rows = [
+        row
+        for row in research_rows
+        if str(row.get("error") or "").startswith("llm_quota")
+        or str(row.get("status") or "") == "failed"
+        and "llm_quota" in str(row.get("error") or "")
+    ]
+    outcome = "ok"
+    if research_rows and len(quota_rows) == len(research_rows):
+        outcome = "quota_failed"
     await store.add_audit(
         session,
         event_type="autopilot_completed",
@@ -523,18 +592,26 @@ async def _run_locked_pass(
             "date": day,
             "market": market,
             "phase": "finished",
+            "outcome": outcome,
             "actions": actions,
             "buys": buys_used,
             "error": error,
         },
     )
+    try:
+        from trader.performance import record_desk_snapshot
+
+        await record_desk_snapshot(session, market=market)
+    except Exception:
+        logger.exception("autopilot snapshot failed for %s", market)
     return {
         "skipped": False,
         "date": day,
         "market": market,
-        "reason": "finished",
+        "reason": "quota_failed" if outcome == "quota_failed" else "finished",
         "actions": actions,
         "error": error,
+        "outcome": outcome,
     }
 
 
@@ -553,6 +630,7 @@ async def autopilot_loop() -> None:
             if due:
                 factory = get_session_factory()
                 any_in_progress = False
+                any_quota_retry = False
                 async with factory() as session:
                     for mid in due:
                         result = await run_autopilot_pass(
@@ -560,7 +638,9 @@ async def autopilot_loop() -> None:
                         )
                         if result.get("reason") == "in_progress":
                             any_in_progress = True
-                if any_in_progress:
+                        if result.get("reason") == "quota_failed":
+                            any_quota_retry = True
+                if any_in_progress or any_quota_retry:
                     delay = 30.0
                 else:
                     next_slots = [

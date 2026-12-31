@@ -148,6 +148,39 @@ class PositionPlanRow(Base):
     )
 
 
+class DeskSnapshotRow(Base):
+    __tablename__ = "desk_snapshots"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    market: Mapped[str] = mapped_column(String(8), index=True, default="us")
+    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    cash: Mapped[float] = mapped_column(Float)
+    market_value: Mapped[float] = mapped_column(Float)
+    equity: Mapped[float] = mapped_column(Float)
+    benchmark_symbol: Mapped[str] = mapped_column(String(16), default="")
+    benchmark_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sleeve_return: Mapped[float | None] = mapped_column(Float, nullable=True)
+    benchmark_return: Mapped[float | None] = mapped_column(Float, nullable=True)
+    alpha: Mapped[float | None] = mapped_column(Float, nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class EventCacheRow(Base):
+    __tablename__ = "event_cache"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    market: Mapped[str] = mapped_column(String(8), index=True, default="us")
+    ticker: Mapped[str] = mapped_column(String(32), default="", index=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class AuditRow(Base):
     __tablename__ = "audit_events"
 

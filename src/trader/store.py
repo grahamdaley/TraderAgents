@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 from uuid import uuid4
@@ -10,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from trader.config import get_settings
 from trader.db import (
     AuditRow,
+    DeskSnapshotRow,
+    EventCacheRow,
     FillRow,
     IntentRow,
     PositionPlanRow,
@@ -98,8 +101,104 @@ async def claim_run_for_decision(session: AsyncSession, run_id: str) -> RunRow |
     return row
 
 
+def _aware(value):
+    if value is None:
+        return None
+    if getattr(value, "tzinfo", None) is None:
+        from datetime import timezone
+
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def proposal_still_open(status: str | None, expires_at, now=None) -> bool:
+    """True only for an unexpired awaiting_human proposal."""
+    if status != "awaiting_human":
+        return False
+    moment = now or utcnow()
+    if expires_at is None or expires_at == "":
+        return True
+    if isinstance(expires_at, str):
+        from datetime import datetime
+
+        text_value = expires_at.replace("Z", "+00:00")
+        try:
+            expires_at = datetime.fromisoformat(text_value)
+        except ValueError:
+            return True
+    expires = _aware(expires_at)
+    if expires is None:
+        return True
+    return expires > _aware(moment)
+
+
+def expire_stale_proposals_sync(market: str | None = None) -> int:
+    """Mark past-TTL inbox rows expired. Safe to call often; no-ops on DB errors."""
+    settings = get_settings()
+    engine = create_engine(settings.database_url_sync)
+    expired = 0
+    try:
+        with engine.begin() as conn:
+            params: dict[str, Any] = {}
+            market_clause = ""
+            if market:
+                market_clause = " AND market = :market"
+                params["market"] = market
+            rows = conn.execute(
+                text(
+                    "SELECT id, run_id, ticker, market, payload FROM proposals "
+                    "WHERE status = 'awaiting_human' AND expires_at <= NOW()"
+                    + market_clause
+                ),
+                params,
+            ).mappings()
+            for row in rows:
+                payload = dict(row["payload"] or {})
+                payload["status"] = "expired"
+                conn.execute(
+                    text(
+                        "UPDATE proposals SET status = 'expired', payload = CAST(:payload AS jsonb) "
+                        "WHERE id = :id"
+                    ),
+                    {"id": row["id"], "payload": json.dumps(payload)},
+                )
+                conn.execute(
+                    text(
+                        "UPDATE runs SET status = 'expired', updated_at = NOW() "
+                        "WHERE id = :run_id AND status IN "
+                        "('awaiting_human', 'running', 'processing_decision')"
+                    ),
+                    {"run_id": row["run_id"]},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO audit_events (id, run_id, event_type, actor, payload) "
+                        "VALUES (:id, :run_id, 'proposal_expired', 'system', CAST(:payload AS jsonb))"
+                    ),
+                    {
+                        "id": str(uuid4()),
+                        "run_id": row["run_id"],
+                        "payload": json.dumps(
+                            {
+                                "proposal_id": row["id"],
+                                "ticker": row["ticker"],
+                                "market": row["market"],
+                            }
+                        ),
+                    },
+                )
+                expired += 1
+    except Exception:  # noqa: BLE001
+        logger.exception("expire_stale_proposals_sync failed")
+        return 0
+    finally:
+        engine.dispose()
+    return expired
+
+
 def list_open_proposal_tickers_sync(market: str = "us") -> set[str]:
     """Sync lookup for policy_node (runs inside LangGraph worker threads)."""
+    expire_stale_proposals_sync(market)
     settings = get_settings()
     engine = create_engine(settings.database_url_sync)
     try:
@@ -107,7 +206,8 @@ def list_open_proposal_tickers_sync(market: str = "us") -> set[str]:
             rows = conn.execute(
                 text(
                     "SELECT DISTINCT ticker FROM proposals "
-                    "WHERE status = 'awaiting_human' AND market = :market"
+                    "WHERE status = 'awaiting_human' AND market = :market "
+                    "AND expires_at > NOW()"
                 ),
                 {"market": market},
             )
@@ -156,9 +256,57 @@ async def upsert_proposal(session: AsyncSession, proposal: TradeProposal) -> Pro
     return row
 
 
+async def expire_stale_proposals(
+    session: AsyncSession, *, market: str | None = None
+) -> list[dict[str, Any]]:
+    """Mark awaiting_human proposals past expires_at as expired, with their runs.
+
+    Idempotent: already-expired rows are ignored. Safe to call from inbox,
+    exit review, autopilot, and policy duplicate checks.
+    """
+    now = utcnow()
+    stmt = select(ProposalRow).where(ProposalRow.status == "awaiting_human")
+    if market:
+        stmt = stmt.where(ProposalRow.market == market)
+    result = await session.execute(stmt)
+    expired: list[dict[str, Any]] = []
+    for row in result.scalars():
+        if proposal_still_open(row.status, row.expires_at, now):
+            continue
+        payload = dict(row.payload or {})
+        payload["status"] = "expired"
+        row.status = "expired"
+        row.payload = payload
+        run = await session.get(RunRow, row.run_id)
+        if run and run.status in {"awaiting_human", "running", "processing_decision"}:
+            run.status = "expired"
+            run.updated_at = now
+        item = {
+            "proposal_id": row.id,
+            "run_id": row.run_id,
+            "ticker": row.ticker,
+            "market": getattr(row, "market", None) or "us",
+        }
+        expired.append(item)
+        session.add(
+            AuditRow(
+                id=str(uuid4()),
+                run_id=row.run_id,
+                event_type="proposal_expired",
+                actor="system",
+                payload=item,
+            )
+        )
+    if expired:
+        await session.commit()
+    return expired
+
+
 async def list_open_proposals(
     session: AsyncSession, *, market: str | None = None
 ) -> list[ProposalRow]:
+    await expire_stale_proposals(session, market=market)
+    now = utcnow()
     stmt = (
         select(ProposalRow)
         .where(ProposalRow.status == "awaiting_human")
@@ -167,7 +315,11 @@ async def list_open_proposals(
     if market:
         stmt = stmt.where(ProposalRow.market == market)
     result = await session.execute(stmt)
-    return list(result.scalars())
+    return [
+        row
+        for row in result.scalars()
+        if proposal_still_open(row.status, row.expires_at, now)
+    ]
 
 
 async def get_proposal(session: AsyncSession, proposal_id: str) -> ProposalRow | None:

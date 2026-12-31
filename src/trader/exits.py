@@ -141,13 +141,19 @@ async def review_exits(
             return {"skipped": True, "date": day, "market": mid, "actions": []}
 
         settings = get_settings()
+        await store.expire_stale_proposals(session, market=mid)
         plans = await store.list_open_plans(session, market=mid)
         open_rows = await store.list_open_proposals(session, market=mid)
         blocked = {row.ticker.upper() for row in open_rows}
         runs = await store.list_runs(session, limit=100, market=mid)
         for run in runs:
-            if run.status in {"running", "awaiting_human", "processing_decision"}:
+            if run.status in {"running", "processing_decision"}:
                 blocked.add(run.ticker.upper())
+            elif run.status == "awaiting_human":
+                proposal = ((run.state_snapshot or {}).get("trade_proposal") or {})
+                expires = proposal.get("expires_at")
+                if store.proposal_still_open("awaiting_human", expires, moment):
+                    blocked.add(run.ticker.upper())
 
         # Desk intents already sent to IBKR as SELL, waiting for fill.
         pending_sells: set[str] = set()
@@ -351,6 +357,12 @@ async def review_exits(
             event_type=event_type,
             payload={"date": f"{mid}:{day}" if scheduled else day, "market": mid, "actions": actions},
         )
+        try:
+            from trader.performance import record_desk_snapshot
+
+            await record_desk_snapshot(session, market=mid, book=book, plans=plans)
+        except Exception:
+            logger.exception("desk snapshot failed for %s", mid)
         return {"skipped": False, "date": day, "market": mid, "actions": actions}
 
 

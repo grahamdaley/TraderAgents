@@ -235,7 +235,7 @@ class MarketDataTools:
         if vix is None and realized_vol_pct is not None:
             # VIX-like proxy so classify_regime keeps working for HK.
             vix = realized_vol_pct
-        return {
+        snapshot = {
             "vix": vix,
             "spx": values.get("spx"),
             "tnx": values.get("tnx") if mid == "us" else None,
@@ -247,6 +247,16 @@ class MarketDataTools:
                 as_of=datetime.now(timezone.utc),
             ).model_dump(mode="json"),
         }
+        try:
+            from trader.events import event_within_sessions, macro_events_near
+
+            snapshot["calendar"] = macro_events_near(mid, sessions=1)
+            snapshot["event_within_1_session"] = event_within_sessions(mid, sessions=1)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("macro calendar unavailable: %s", exc)
+            snapshot["calendar"] = []
+            snapshot["event_within_1_session"] = False
+        return snapshot
 
 
 @lru_cache

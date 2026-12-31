@@ -32,14 +32,20 @@ services:
       # gnzsnz maps paper API to 4004 inside the published port mapping convention
       - "4004:4004"
       - "5900:5900"
+    healthcheck:
+      # API port open is the usable login signal compose can see without IB credentials.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/4004"]
+      interval: 10s
+      timeout: 6s
+      retries: 18
+      start_period: 90s
 
   api:
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    # Reload so volume-mounted src/ changes apply without a manual recreate.
-    command: ["uvicorn", "trader.api:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    command: ["uvicorn", "trader.api:app", "--host", "0.0.0.0", "--port", "8000"]
     env_file:
       - .env
     environment:
@@ -53,7 +59,19 @@ services:
       postgres:
         condition: service_healthy
       ib-gateway:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)); raise SystemExit(0 if d.get('ok') else 1)",
+        ]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+      start_period: 180s
     volumes:
       - ./src:/app/src
       - ./config:/app/config

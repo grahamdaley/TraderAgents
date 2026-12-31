@@ -115,6 +115,12 @@ docker compose -f docker-compose.yml -f docker-compose.deploy.yml up -d
 
 Open the console at `http://<linux-box-lan-ip>:8080`.
 
+Host recovery is compose healthchecks plus `restart: unless-stopped`. IB Gateway is healthy when the paper API port accepts TCP; the API is healthy when `/api/health` reports `ok` and `broker_connected`. The API retries the IB handshake for a few minutes on startup. Recreate the stack if a container stays unhealthy:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.deploy.yml up -d
+```
+
 Stop with:
 
 ```bash

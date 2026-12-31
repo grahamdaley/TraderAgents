@@ -257,6 +257,8 @@ For edits, include `"quantity"` and/or `"limit_price"`.
 | Symptom | What to check |
 |---|---|
 | Console shows “connecting…” | API not running; open `/api/health` |
+| Header says IBKR disconnected | Gateway login or API session is down; check compose health and API logs |
+| Header shows LLM quota | Nous returned HTTP 402; restore credits, then retry research |
 | Catalog / model errors on startup | `NOUS_API_KEY`, model ids on Portal, or set `SKIP_NOUS_CATALOG_CHECK=true` for mocks |
 | Run stuck or failed | Runs → Open → `error` field and Audit tab |
 | Inbox empty after research | Policy may have rejected (`HOLD`, restricted ticker, cash); check run status |

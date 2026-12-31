@@ -109,6 +109,12 @@ def test_only_a_finished_pass_closes_the_day():
     assert pass_already_finished({"phase": "finished", "date": "2026-11-16"}) is True
     assert pass_already_finished({"phase": "started", "date": "2026-11-16"}) is False
     assert pass_already_finished({"date": "2026-11-16"}) is False
+    assert (
+        pass_already_finished(
+            {"phase": "finished", "date": "2026-11-16", "outcome": "quota_failed"}
+        )
+        is False
+    )
 
 
 def test_schedule_skips_weekends_and_waits_for_the_open():
@@ -177,6 +183,9 @@ async def test_pass_approves_medium_and_skips_low(monkeypatch):
     async def list_open_proposals(session, **kwargs):
         return []
 
+    async def expire_stale_proposals(session, **kwargs):
+        return []
+
     async def save_scan(session, **kwargs):
         return SimpleNamespace(id="scan-1")
 
@@ -221,9 +230,15 @@ async def test_pass_approves_medium_and_skips_low(monkeypatch):
     monkeypatch.setattr("trader.autopilot.get_book_snapshot", lambda market="us": _Book())
     monkeypatch.setattr("trader.store.list_runs", list_runs)
     monkeypatch.setattr("trader.store.list_open_proposals", list_open_proposals)
+    monkeypatch.setattr("trader.store.expire_stale_proposals", expire_stale_proposals)
     monkeypatch.setattr("trader.store.save_scan", save_scan)
     monkeypatch.setattr("trader.autopilot.start_research_run", start_research_run)
     monkeypatch.setattr("trader.services.resume_with_decision", resume_with_decision)
+
+    async def record_desk_snapshot(session, **kwargs):
+        return {}
+
+    monkeypatch.setattr("trader.performance.record_desk_snapshot", record_desk_snapshot)
 
     result = await run_autopilot_pass(
         session=object(),
